@@ -4,7 +4,7 @@
 
 **No widgets. No jQuery. No bloat — just clean, templated output.**
 
-[![Version](https://img.shields.io/badge/stable-v2.0.2-blue.svg)](https://wordpress.org/plugins/init-recent-comments/)
+[![Version](https://img.shields.io/badge/stable-v2.0.3-blue.svg)](https://wordpress.org/plugins/init-recent-comments/)
 [![License](https://img.shields.io/badge/license-GPLv2-blue.svg)](https://www.gnu.org/licenses/gpl-2.0.html)
 ![Made with ❤️ in HCMC](https://img.shields.io/badge/Made%20with-%E2%9D%A4%EF%B8%8F%20in%20HCMC-blue)
 
@@ -16,20 +16,6 @@ Built with flexibility and simplicity in mind — clean markup, minimal CSS, and
 
 Ideal for blogs, news sites, or any project that values both performance and clean design.
 
-## What's New in v2.0.1
-
-- **Security**: recent comments only include comments on published posts (same rule as core's Recent Comments widget), and recent reviews skip reviews on posts that aren't publicly viewable — no more leaking private/draft post titles or content
-- **Security (Abilities API)**: looking up guest comments by email requires the `moderate_comments` capability; non-approved reviews require `manage_options`
-- **Fixes**: `maxheight` is now actually applied, "Disable built-in CSS" also covers blocks, review links are no longer double-escaped, "time ago" uses GMT, Shortcode Builder strings are translated
-- **Performance**: batched loading of posts/users/parent comments (≈6 queries instead of ≈33 for 10 comments), and TTL caches now auto-invalidate when data changes
-- **Code quality**: full WordPress Coding Standards (WPCS 3) compliance
-
-## What's New in v2.0.0
-
-- **Block Editor (Gutenberg) support**: four dynamic blocks — Recent Comments, Recent Reviews, User Recent Comments, User Recent Reviews — grouped under their own **Init Recent Comments** category in the block inserter. Each block is registered via `block.json` with a PHP `render.php` that calls the exact same shortcode function as its shortcode counterpart, so output never diverges. A single no-build-step vanilla JS file powers the editor integration, with `wp.serverSideRender` for live preview
-- **Abilities API support (WordPress 6.9+)**: registers four read-only abilities — `get-recent-comments`, `get-recent-reviews`, `get-user-recent-comments`, `get-user-recent-reviews` — mapping 1:1 to all four shortcodes. This plugin has no write actions at all (it's a pure display plugin), so all of its functionality is safely exposed. Discoverable and executable via PHP, `wp_get_abilities()`, and the `wp-abilities/v1` REST namespace when a site opts in. Review-related abilities gracefully return an empty list if Init Review System isn't active. Fully optional: on WordPress versions older than 6.9, this silently does nothing
-- **Requires at least** raised from 5.5 to 6.9 to support the Abilities API. `Requires PHP` stays at 7.4
-
 ## Features
 
 - Block Editor (Gutenberg) blocks: Recent Comments, Recent Reviews, User Recent Comments, User Recent Reviews — each with a live server-side preview in the editor
@@ -40,6 +26,7 @@ Ideal for blogs, news sites, or any project that values both performance and cle
 - Shortcode for a specific user's recent reviews: `[init_plugin_suite_user_recent_reviews]` (legacy alias: `[init_user_recent_reviews]`)
 - Template-based rendering (`comment-item.php`, `wrapper.php`, `review-item.php`, `review-wrapper.php`)
 - Disable built-in CSS and use your own styling
+- Fast on large sites: batched loading of posts/users/parent comments, total counts read from each post's stored comment count, and cached lists that persist between page views even without Redis / Memcached
 - No widgets, no jQuery, no frontend dependencies
 - Developer-ready — filters, REST endpoints, and lazy loading (planned)
 - Translation-ready (`.pot` file included)
@@ -125,6 +112,10 @@ This plugin provides multiple filters for customizing cache duration and perform
 
 By default, comment and review queries are **not cached** (TTL = 0) so newly posted comments always show up immediately. Total comment count queries default to a 5-minute TTL instead, since counts are less time-sensitive. You can enable caching for the other queries yourself via the filters below if your site has heavy traffic and can tolerate a short delay.
 
+Cached lists refresh automatically whenever a comment is added, edited, approved or deleted, or when a post's status or title changes. On sites with a persistent object cache (Redis / Memcached), the object cache is used; on sites without one, lists are kept in transients (comment IDs only), so the cache still works between page views.
+
+Total comment counts add up each post's stored `comment_count` instead of counting every row of the comments table, which stays fast on sites with hundreds of thousands of comments.
+
 | Filter | Description | Applies To | Params |
 |---------|-------------|-------------|---------|
 | `init_plugin_suite_recent_comments_ttl` | Control TTL (in seconds) for recent comments | Recent Comments Query | `int $ttl` |
@@ -134,6 +125,7 @@ By default, comment and review queries are **not cached** (TTL = 0) so newly pos
 | `init_plugin_suite_user_recent_reviews_ttl` | Control TTL (in seconds) for a specific user's recent reviews | `[init_user_recent_reviews]` | `int $ttl`, `array $args` |
 | `init_plugin_suite_total_comments_ttl` | Control TTL (in seconds) for total approved comment counts by post type | Total Comments Query | `int $ttl`, `array $post_types` |
 | `init_plugin_suite_total_by_posts_ttl` | Control TTL (in seconds) for total comments across multiple post IDs | Total by Post IDs Query | `int $ttl`, `array $post_ids` |
+| `init_plugin_suite_recent_comments_exact_total` | Return `true` to count approved comments row by row (the pre-2.0.3 method) instead of summing each post's stored comment count | Total Comments Query | `bool $exact`, `array $post_types` |
 
 ## Installation
 
