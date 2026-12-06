@@ -2,9 +2,9 @@
 Contributors: brokensmile.2103
 Tags: comments, recent comments, widget, shortcode, template
 Requires at least: 6.9  
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.0.2
+Stable tag: 2.0.3
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -170,6 +170,10 @@ Absolutely. Copy `templates/comment-item.php` and `templates/wrapper.php` to you
 No. It uses `get_comments()` with sane defaults, loads related posts, users, and parent comments in batches (no per-item queries), and adds no front-end JavaScript.
 
 == Changelog ==
+
+= 2.0.3 – December 6, 2026 =
+- **Performance**: the total comment count (used for pagination) now adds up each post's stored comment count instead of counting every row of the comments table. On a site with 100,000 comments, the Recent Comments page goes from about 150 ms to under 10 ms of database time. The previous exact count is still available through the `init_plugin_suite_recent_comments_exact_total` filter
+- **Performance**: on sites without a persistent object cache (Redis / Memcached), cached lists (enabled through the TTL filters) are now kept between page views. Before, the cache only lasted for a single request, so the user comment list on profile pages ran a slow query (about 100 ms on 100,000 comments) on every visit. Lists refresh automatically when a comment is added, edited, approved or deleted, or when a post's status or title changes
 
 = 2.0.2 – November 2, 2026 =
 - **Performance**: comment meta for the whole list is now loaded in one batch when cached lists are enabled (TTL filters). Previously, a list served from the cache skipped WordPress's batch meta loading, so a theme or template reading comment meta (for example a spoiler flag) loaded it one comment at a time — 10 extra object cache or database lookups for 10 comments

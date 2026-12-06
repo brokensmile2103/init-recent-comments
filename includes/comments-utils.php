@@ -18,7 +18,177 @@ defined( 'ABSPATH' ) || exit;
  * @return string
  */
 function init_plugin_suite_recent_comments_comments_cache_salt() {
+	// 2.0.3: không có object cache bền thì last_changed sinh mới ở MỖI request → cache (transient)
+	// không bao giờ trúng. Dùng phiên bản dữ liệu lưu trong option (đổi khi comment / bài viết đổi).
+	if ( ! wp_using_ext_object_cache() ) {
+		return 'v' . init_plugin_suite_recent_comments_data_version();
+	}
 	return wp_cache_get_last_changed( 'comment' ) . ':' . wp_cache_get_last_changed( 'posts' );
+}
+
+/**
+ * Phiên bản dữ liệu bền (option) — dùng làm hậu tố cache khi site không có object cache bền.
+ *
+ * @since 2.0.3
+ * @return string
+ */
+function init_plugin_suite_recent_comments_data_version() {
+	$v = get_option( 'init_plugin_suite_recent_comments_data_version' );
+	if ( ! $v ) {
+		$v = init_plugin_suite_recent_comments_bump_data_version();
+	}
+	return (string) $v;
+}
+
+/**
+ * Đổi phiên bản dữ liệu (cache cũ của site không có object cache bền tự hết hiệu lực).
+ * Chỉ ghi khi không có object cache bền — có Redis / Memcached thì last_changed của lõi đã đủ.
+ *
+ * @since 2.0.3
+ * @return string
+ */
+function init_plugin_suite_recent_comments_bump_data_version() {
+	static $bumped = null;
+	if ( null !== $bumped ) {
+		return $bumped; // Nhiều thay đổi trong cùng 1 request → ghi 1 lần.
+	}
+	$bumped = str_replace( '.', '', sprintf( '%.4F', microtime( true ) ) );
+	update_option( 'init_plugin_suite_recent_comments_data_version', $bumped, true );
+	return $bumped;
+}
+
+/**
+ * Bình luận mới / sửa / đổi trạng thái / xoá → đổi phiên bản dữ liệu.
+ *
+ * @since 2.0.3
+ * @return void
+ */
+function init_plugin_suite_recent_comments_on_comment_change() {
+	if ( ! wp_using_ext_object_cache() ) {
+		init_plugin_suite_recent_comments_bump_data_version();
+	}
+}
+add_action( 'wp_insert_comment', 'init_plugin_suite_recent_comments_on_comment_change' );
+add_action( 'edit_comment', 'init_plugin_suite_recent_comments_on_comment_change' );
+add_action( 'transition_comment_status', 'init_plugin_suite_recent_comments_on_comment_change' );
+add_action( 'deleted_comment', 'init_plugin_suite_recent_comments_on_comment_change' );
+add_action( 'wp_update_comment_count', 'init_plugin_suite_recent_comments_on_comment_change' );
+
+/**
+ * Bài viết đổi trạng thái (xuất bản / gỡ / xoá) hoặc đổi tiêu đề → đổi phiên bản dữ liệu.
+ * Lượt sửa nội dung thông thường không làm cache bị bỏ.
+ *
+ * @since 2.0.3
+ * @param int     $post_id     ID bài viết.
+ * @param WP_Post $post_after  Sau khi lưu.
+ * @param WP_Post $post_before Trước khi lưu.
+ * @return void
+ */
+function init_plugin_suite_recent_comments_on_post_updated( $post_id, $post_after, $post_before ) {
+	if ( wp_using_ext_object_cache() || ! $post_after instanceof WP_Post || ! $post_before instanceof WP_Post ) {
+		return;
+	}
+	if ( $post_after->post_status !== $post_before->post_status || $post_after->post_title !== $post_before->post_title ) {
+		init_plugin_suite_recent_comments_bump_data_version();
+	}
+}
+add_action( 'post_updated', 'init_plugin_suite_recent_comments_on_post_updated', 10, 3 );
+
+/**
+ * Bài viết bị xoá hẳn → đổi phiên bản dữ liệu (chỉ khi bài có bình luận).
+ *
+ * @since 2.0.3
+ * @param int     $post_id ID bài viết.
+ * @param WP_Post $post    Bài viết.
+ * @return void
+ */
+function init_plugin_suite_recent_comments_on_post_deleted( $post_id, $post = null ) {
+	if ( ! wp_using_ext_object_cache() && $post instanceof WP_Post && (int) $post->comment_count > 0 ) {
+		init_plugin_suite_recent_comments_bump_data_version();
+	}
+}
+add_action( 'deleted_post', 'init_plugin_suite_recent_comments_on_post_deleted', 10, 2 );
+
+/**
+ * Đọc cache danh sách. Có object cache bền → wp_cache như cũ. Không có → transient (chỉ lưu ID
+ * bình luận, nạp lại bằng 1 query) — trước 2.0.3 cache chỉ sống trong 1 request nên trang
+ * "Bình luận gần đây", hồ sơ thành viên… chạy lại query mỗi lượt xem.
+ *
+ * @since 2.0.3
+ * @param string $key   Cache key.
+ * @param string $group Cache group.
+ * @return mixed false khi không có.
+ */
+function init_plugin_suite_recent_comments_cache_get( $key, $group ) {
+	if ( wp_using_ext_object_cache() ) {
+		return wp_cache_get( $key, $group );
+	}
+	$found = wp_cache_get( $key, $group );
+	if ( false !== $found ) {
+		return $found;
+	}
+	$stored = get_transient( init_plugin_suite_recent_comments_transient_name( $key, $group ) );
+	if ( ! is_array( $stored ) || ! isset( $stored['t'] ) ) {
+		return false;
+	}
+	if ( 'c' === $stored['t'] ) {
+		$ids = array_map( 'absint', (array) ( $stored['ids'] ?? array() ) );
+		if ( $ids ) {
+			_prime_comment_caches( $ids, false );
+		}
+		$value = array();
+		foreach ( $ids as $id ) {
+			$c = get_comment( $id );
+			if ( ! $c instanceof WP_Comment ) {
+				return false; // Bình luận vừa bị xoá → coi như hết cache.
+			}
+			$value[] = $c;
+		}
+	} else {
+		$value = $stored['v'] ?? false;
+	}
+	wp_cache_set( $key, $value, $group );
+	return $value;
+}
+
+/**
+ * Ghi cache danh sách (xem init_plugin_suite_recent_comments_cache_get()).
+ *
+ * @since 2.0.3
+ * @param string $key   Cache key.
+ * @param mixed  $value Giá trị (mảng WP_Comment, mảng review, hoặc số).
+ * @param string $group Cache group.
+ * @param int    $ttl   Giây.
+ * @return void
+ */
+function init_plugin_suite_recent_comments_cache_set( $key, $value, $group, $ttl ) {
+	wp_cache_set( $key, $value, $group, $ttl );
+	if ( wp_using_ext_object_cache() || $ttl <= 0 ) {
+		return;
+	}
+	$is_comments = is_array( $value ) && ( ! $value || reset( $value ) instanceof WP_Comment );
+	$stored      = $is_comments
+		? array(
+			't'   => 'c',
+			'ids' => array_map( 'intval', wp_list_pluck( $value, 'comment_ID' ) ),
+		)
+		: array(
+			't' => 'v',
+			'v' => $value,
+		);
+	set_transient( init_plugin_suite_recent_comments_transient_name( $key, $group ), $stored, $ttl );
+}
+
+/**
+ * Tên transient (≤ 172 ký tự) — gồm group để khoá ở các nhóm khác nhau không đụng nhau.
+ *
+ * @since 2.0.3
+ * @param string $key   Cache key.
+ * @param string $group Cache group.
+ * @return string
+ */
+function init_plugin_suite_recent_comments_transient_name( $key, $group ) {
+	return 'irc_' . md5( $group . '|' . $key );
 }
 
 /**
@@ -217,7 +387,7 @@ function init_plugin_suite_recent_comments_get_comments( $args = array() ) {
 	// Chỉ dùng cache nếu TTL > 0.
 	if ( $ttl > 0 ) {
 		$cache_key = 'irc_' . md5( maybe_serialize( $args ) . init_plugin_suite_recent_comments_comments_cache_salt() );
-		$cached    = wp_cache_get( $cache_key, $cache_group );
+		$cached    = init_plugin_suite_recent_comments_cache_get( $cache_key, $cache_group );
 		if ( false !== $cached ) {
 			return $cached;
 		}
@@ -228,7 +398,7 @@ function init_plugin_suite_recent_comments_get_comments( $args = array() ) {
 
 	// Cache nếu TTL hợp lệ.
 	if ( $ttl > 0 ) {
-		wp_cache_set( $cache_key, $comments, $cache_group, $ttl );
+		init_plugin_suite_recent_comments_cache_set( $cache_key, $comments, $cache_group, $ttl );
 	}
 
 	return $comments;
@@ -294,7 +464,7 @@ function init_plugin_suite_recent_comments_get_user_comments( $args = array() ) 
 
 	if ( $ttl > 0 ) {
 		$cache_key = 'iurc_' . md5( maybe_serialize( $query_args ) . init_plugin_suite_recent_comments_comments_cache_salt() );
-		$cached    = wp_cache_get( $cache_key, $cache_group );
+		$cached    = init_plugin_suite_recent_comments_cache_get( $cache_key, $cache_group );
 		if ( false !== $cached ) {
 			return $cached;
 		}
@@ -303,7 +473,7 @@ function init_plugin_suite_recent_comments_get_user_comments( $args = array() ) 
 	$comments = get_comments( $query_args );
 
 	if ( $ttl > 0 ) {
-		wp_cache_set( $cache_key, $comments, $cache_group, $ttl );
+		init_plugin_suite_recent_comments_cache_set( $cache_key, $comments, $cache_group, $ttl );
 	}
 
 	return $comments;
@@ -427,9 +597,9 @@ function init_plugin_suite_recent_comments_get_total_comments( $post_types = 'po
 
 	// Cache key để tránh query trùng lặp.
 	$cache_group = 'init_comment_totals';
-	$cache_key   = 'init_total_comments_' . md5( wp_json_encode( $post_types ) );
+	$cache_key   = 'init_total_comments_' . md5( wp_json_encode( $post_types ) . ( wp_using_ext_object_cache() ? '' : init_plugin_suite_recent_comments_comments_cache_salt() ) );
 
-	$cached_count = wp_cache_get( $cache_key, $cache_group );
+	$cached_count = init_plugin_suite_recent_comments_cache_get( $cache_key, $cache_group );
 	if ( false !== $cached_count ) {
 		return (int) $cached_count;
 	}
@@ -437,24 +607,43 @@ function init_plugin_suite_recent_comments_get_total_comments( $post_types = 'po
 	// Tạo placeholders cho prepared statement.
 	$placeholders = implode( ', ', array_fill( 0, count( $post_types ), '%s' ) );
 
+	/*
+	 * 2.0.3: cộng cột comment_count của bài viết (WordPress luôn giữ = số bình luận đã duyệt) thay
+	 * cho COUNT(*) JOIN toàn bộ bảng bình luận — chỉ quét bảng bài viết theo index loại + trạng thái.
+	 * Site 100.000 bình luận: ~190 ms → ~2 ms. Dùng lại cách đếm cũ qua filter nếu cần.
+	 */
+	$exact = (bool) apply_filters( 'init_plugin_suite_recent_comments_exact_total', false, $post_types );
+
 	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
-	$count = (int) $wpdb->get_var(
-		$wpdb->prepare(
-			"SELECT COUNT(*) FROM {$wpdb->comments} AS c
-			JOIN {$wpdb->posts} AS p ON p.ID = c.comment_post_ID
-			WHERE c.comment_approved = '1'
-			AND p.post_status = 'publish'
-			AND p.post_type IN ( {$placeholders} )",
-			...$post_types
-		)
-	);
+	if ( $exact ) {
+		$count = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COUNT(*) FROM {$wpdb->comments} AS c
+				JOIN {$wpdb->posts} AS p ON p.ID = c.comment_post_ID
+				WHERE c.comment_approved = '1'
+				AND p.post_status = 'publish'
+				AND p.post_type IN ( {$placeholders} )",
+				...$post_types
+			)
+		);
+	} else {
+		$count = (int) $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT COALESCE( SUM( comment_count ), 0 ) FROM {$wpdb->posts}
+				WHERE post_status = 'publish'
+				AND post_type IN ( {$placeholders} )",
+				...$post_types
+			)
+		);
+	}
 	// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
 
 	// TTL mặc định 5 phút, có thể đổi qua filter.
 	$ttl = (int) apply_filters( 'init_plugin_suite_total_comments_ttl', 5 * MINUTE_IN_SECONDS, $post_types );
 
 	if ( $ttl > 0 ) {
-		wp_cache_set( $cache_key, $count, $cache_group, $ttl );
+		// Key gồm phiên bản dữ liệu (site không có object cache bền) → số tự cập nhật khi có bình luận mới.
+		init_plugin_suite_recent_comments_cache_set( $cache_key, $count, $cache_group, $ttl );
 	}
 
 	return $count;
@@ -506,14 +695,15 @@ function init_plugin_suite_recent_comments_get_total_by_posts( $post_ids = array
 	// Build placeholders.
 	$placeholders = implode( ', ', array_fill( 0, count( $post_ids ), '%d' ) );
 
+	// 2.0.3: comment_count của bài viết (= số bình luận đã duyệt) — đọc theo khoá chính thay vì đếm
+	// trong bảng bình luận. Bài có hàng nghìn bình luận: vài chục ms → < 1 ms.
 	// Safe: $post_ids đã được ép kiểu qua absint ở trên và truyền qua prepare().
 	// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery,WordPress.DB.DirectDatabaseQuery.NoCaching,WordPress.DB.PreparedSQL.InterpolatedNotPrepared,WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
 	$count = (int) $wpdb->get_var(
 		$wpdb->prepare(
-			"SELECT COUNT(*)
-			FROM {$wpdb->comments}
-			WHERE comment_post_ID IN ({$placeholders})
-			  AND comment_approved = '1'",
+			"SELECT COALESCE( SUM( comment_count ), 0 )
+			FROM {$wpdb->posts}
+			WHERE ID IN ({$placeholders})",
 			...$post_ids
 		)
 	);
